@@ -3,10 +3,17 @@
 
 set -Euo pipefail          # エラー即終了 & 未定義変数検出
 shopt -s lastpipe
-source .env
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 cd "$ROOT"
+
+source .env
+if [[ -f "${HOME}/.config/infra/monitor.env" ]]; then
+  set -a
+  # shellcheck disable=SC1091
+  source "${HOME}/.config/infra/monitor.env"
+  set +a
+fi
 
 TASK_FILE="tasks.json"
 FAILED_FILE=".failed_tasks"
@@ -25,25 +32,60 @@ done
 
 # --- 自動コミット ---
 discord_and_commit_and_push() {
-   exit_status=$?
+   local task_exit_status=$?
+   local git_exit_status=0
+   local current_datetime
 
-   # Discord 通知 (失敗時のみ)
+   trap - EXIT
+   set +e
+
+   # Discord 通知 (タスク失敗時)
    if [[ -s "$FAILED_FILE" ]]; then
      echo "Some tasks failed:"
      cat "$FAILED_FILE"
      if [[ -n "${DISCORD_WEBHOOK_URL:-}" ]]; then
+       local fail_list
        fail_list=$(paste -sd "," "$FAILED_FILE")
-       jq -n --arg content "${DISCORD_MENTION_STRING} Favorites Updater ‼️ Failed task(s): $fail_list" '{content:$content}' | curl -fSL -H "Content-Type: application/json" -d @- "$DISCORD_WEBHOOK_URL"
+       jq -n --arg content "${DISCORD_MENTION_STRING} Favorites Updater ‼️ Failed task(s): $fail_list" '{content:$content}' | curl -fsSL --max-time 15 -H "Content-Type: application/json" -d @- "$DISCORD_WEBHOOK_URL" || true
      fi
    fi
 
-   set +e
-   CURRENT_DATETIME=$(TZ=Asia/Tokyo date --iso-8601=minutes)
-   git add -A
-   git commit -m "auto-updated: $CURRENT_DATETIME" 2>/dev/null || true
-   git push || true
+   current_datetime=$(TZ=Asia/Tokyo date --iso-8601=minutes)
+   if ! git add -A; then
+     git_exit_status=1
+   elif ! git diff --cached --quiet; then
+     if ! git commit -m "auto-updated: $current_datetime"; then
+       git_exit_status=1
+     fi
+   fi
 
-   exit $exit_status
+   if [[ "$git_exit_status" -eq 0 ]]; then
+     if ! git push; then
+       git_exit_status=1
+     fi
+   fi
+
+   if [[ "$git_exit_status" -ne 0 ]]; then
+     echo "Git commit or push failed." >&2
+     if [[ -n "${DISCORD_WEBHOOK_URL:-}" ]]; then
+       jq -n --arg content "${DISCORD_MENTION_STRING} Favorites Updater ‼️ git commit/push failed" '{content:$content}' | curl -fsSL --max-time 15 -H "Content-Type: application/json" -d @- "$DISCORD_WEBHOOK_URL" || true
+     fi
+   fi
+
+   if [[ "$task_exit_status" -eq 0 && ! -s "$FAILED_FILE" && "$git_exit_status" -eq 0 ]]; then
+     if [[ -n "${HEARTBEAT_FAVS:-}" ]]; then
+       curl -fsS --max-time 15 "${HEARTBEAT_FAVS}?status=up&msg=OK" >/dev/null || echo "Warning: failed to send favs heartbeat" >&2
+     fi
+     exit 0
+   fi
+
+   if [[ "$task_exit_status" -ne 0 ]]; then
+     exit "$task_exit_status"
+   fi
+   if [[ -s "$FAILED_FILE" ]]; then
+     exit 1
+   fi
+   exit "$git_exit_status"
 }
 trap discord_and_commit_and_push EXIT
 
@@ -83,4 +125,5 @@ MAX_PARALLEL=$(jq -r '.max_parallel // 4' "$TASK_FILE")
 # 3) 並列実行 (xargs -P)
 list_tasks | xargs -I{} -P "$MAX_PARALLEL" bash -c 'run_job "$@"' _ {}
 EXIT=$?
+exit "$EXIT"
 
